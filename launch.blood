@@ -1,0 +1,272 @@
+/// Starting a project for real: what each step runs, and watching it until it is ready.
+///
+/// Every step is a child process in its own session, checked on each turn of the window loop, so
+/// nothing here waits. A step is ready when:
+/// - an app has opened, and for Docker Desktop, when its engine answers;
+/// - a Terminal or Rex tab has opened;
+/// - a background command has finished. One that nothing waits for, such as a server, only has to
+///   keep running for `GRACE`.
+namespace clot
+
+const SECOND: u64 = 1_000_000_000
+const GRACE: u64 = 3 * SECOND
+/// How long an app may take to become ready, and one check of it may run.
+const PATIENCE: u64 = 180 * SECOND
+const ONE_CHECK: u64 = 10 * SECOND
+
+/// Where things are for this user.
+pub struct Places {
+    pub home: str
+    pub shell: str
+    /// Clot itself, which opens Rex tabs as `clot --rex-tab`.
+    pub exe: str
+    pub logs: str
+}
+
+/// A script for `/bin/sh`, with `args` as `$1`, `$2` and so on, so no value is ever read as code.
+pub struct Recipe {
+    pub script: str
+    pub args: Vec<str>
+    pub folder: str
+}
+
+/// A step's child process. `pid` is 0 in the pause between two readiness checks.
+@derive(Copy)
+priv struct Job {
+    step: u64
+    pid: u32
+    checking: bool = false
+    /// When this phase began, and when `pid` last started or stopped.
+    since: u64
+    turned: u64
+}
+
+pub struct Crew {
+    pub run: u64 = 0
+    pub jobs: Vec<Job> = []
+}
+
+/// `folder` as a full path. Empty means the home folder, and so does the start of a relative path.
+pub fn full_path(folder: str, home: str) -> str {
+    let f = folder.trim()
+    if f.is_empty() || f == "~" { return home.clone() }
+    if f.starts_with("/") { return f.clone() }
+    if f.starts_with("~/") { "$home/${f[2..f.len()]}" } else { "$home/$f" }
+}
+
+/// `text` as one word for a POSIX shell.
+fn quoted(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+/// `text` as a file name.
+fn as_file(text: str) -> str {
+    let name = text.replace("/", "-").replace(":", "-").trim()
+    if name.is_empty() || name.starts_with(".") { "Step $name" } else { name.clone() }
+}
+
+pub fn log_path(p: Project, i: u64, at: Places) -> str {
+    "${at.logs}/${as_file(p.name)} - ${i + 1} ${as_file(p.steps[i].name)}.log"
+}
+
+/// Run by the user's own shell as a login, interactive one, because that is what sets up PATH for
+/// tools such as nvm and Homebrew. What the shell itself prints stays out of the log.
+const IN_BACKGROUND: str = "export CLOT_LOG=\"$$1\" CLOT_LINE=\"$$2\"; : >\"$$1\"; exec \"$$3\" -lic 'eval \"$$CLOT_LINE\" >\"$$CLOT_LOG\" 2>&1' >/dev/null 2>&1"
+
+/// macOS opens a `.command` file in whichever terminal the user has set for them.
+const IN_TERMINAL: str = "exec >\"$$1\" 2>&1; d=$$(mktemp -d \"$${TMPDIR:-/tmp}/clot.XXXXXX\") && printf '%s' \"$$2\" >\"$$d/$$3.command\" && chmod 700 \"$$d/$$3.command\" && exec /usr/bin/open -g \"$$d/$$3.command\""
+
+/// What the terminal runs. It removes itself, and leaves a shell open once the command ends.
+fn terminal_script(line: str, folder: str, shell: str) -> str {
+    let lines: Vec<str> = [
+        "#!/bin/sh"
+        "rm -f \"$$0\"; rmdir \"$$(dirname \"$$0\")\" 2>/dev/null"
+        "cd ${quoted(folder)} || exit 1"
+        "clear"
+        "CLOT_LINE=${quoted(line)} ${quoted(shell)} -lic 'eval \"$$CLOT_LINE\"'"
+        "exec ${quoted(shell)} -li"
+        ""
+    ]
+    std.text.join(lines, "\n")
+}
+
+pub fn recipe(p: Project, i: u64, at: Places) -> Recipe {
+    let log = log_path(p, i, at)
+    let step = p.steps[i]
+    match step.action {
+        .App { path } => Recipe { script: "exec /usr/bin/open -g \"$$2\" >\"$$1\" 2>&1", args: [log, path.clone()], folder: at.home.clone() }
+        .Command { line, folder, run_in } => {
+            let dir = full_path(folder, at.home)
+            match run_in {
+                .Background => Recipe { script: IN_BACKGROUND.clone(), args: [log, line.clone(), at.shell.clone()], folder: dir }
+                .Terminal => Recipe { script: IN_TERMINAL.clone(), args: [log, terminal_script(line, dir, at.shell), as_file(step.name)], folder: at.home.clone() }
+                .RexTab => Recipe {
+                    script: "log=\"$$1\"; shift; exec \"$$@\" >\"$$log\" 2>&1"
+                    args: [log, at.exe.clone(), "--rex-tab", p.name.clone(), step.name.clone(), dir, at.shell.clone(), line.clone()]
+                    folder: at.home.clone()
+                }
+            }
+        }
+    }
+}
+
+/// How to tell that an app is ready once it has opened, or `.None` when opening is enough.
+/// Docker Desktop opens long before its engine can run anything.
+pub fn check_for(step: Step) -> Option<Recipe> {
+    if step.action is .App { path } && file_name(path) == "Docker.app" {
+        return .Some(Recipe { script: "exec \"$$1/Contents/Resources/bin/docker\" ps -q >/dev/null 2>&1", args: [path.clone()], folder: "/" })
+    }
+    .None
+}
+
+/// Starts `r` in a session of its own and returns its process id, or 0 when it can't start.
+priv fn begin(r: Recipe) -> u32 needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", r.script.clone(), "clot"]
+    for a in r.args { cmd.args.push(a.clone()) }
+    cmd.cwd = r.folder.clone()
+    let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(cmd, how) catch { std.sys.IoError { .. } => { return 0 } }
+    match std.sys.IoChild.detach(move child) {
+        .Ok { value } => value
+        .Err { error } => { let std.sys.IoDetachError { child: c, .. } = move error; std.sys.IoChild.abort(move c); 0 }
+    }
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+/// What stops step `i` before it can start, or `""`.
+priv fn missing(p: Project, i: u64, at: Places) -> str needs { std.sys.Fs } {
+    match p.steps[i].action {
+        .App { path } => if is_there(path) { "" } else { "App not found" }
+        .Command { folder, .. } => if is_there(full_path(folder, at.home)) { "" } else { "Folder not found" }
+    }
+}
+
+/// The last thing a step printed, for the line under the list.
+pub fn last_line(path: str) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, 4_000_000) catch { std.sys.IoError { .. } => { return "" } }
+    let out = ""
+    for line in std.text.from_utf8_lossy(bytes).split("\n") {
+        let t = plain(line)
+        // Bash says this itself when a command calls `exit`.
+        if !t.is_empty() && t != "logout" { out = t }
+    }
+    out
+}
+
+/// `line` without terminal colors and other control characters.
+fn plain(line: str) -> str {
+    let out = ""
+    let skip = false
+    for c in line.chars() {
+        let n: u32 = c
+        if skip {
+            if (n >= 65 && n <= 90) || (n >= 97 && n <= 122) { skip = false }
+        } else if n == 27 {
+            skip = true
+        } else if n >= 32 && n != 127 {
+            out.push_char(c)
+        }
+    }
+    out.trim().clone()
+}
+
+priv fn is_waited_for(p: Project, i: u64) -> bool {
+    for s in p.steps { if s.after == .Some(i) { return true } }
+    false
+}
+
+/// Ends every child still being watched, because the launch was stopped.
+fn Crew.stop(mut c: Crew) needs { Native } {
+    for j in c.jobs { if j.pid != 0 { Native.let_go(j.pid, 1) } }
+    c.jobs = []
+}
+
+/// Whether anything is starting, so the loop should look again soon.
+fn Crew.is_busy(c: Crew, s: State) -> bool { c.jobs.len() > 0 || s.to_start.len() > 0 }
+
+priv fn is_rex(p: Project, i: u64) -> bool { p.steps[i].action is .Command { run_in: .RexTab, .. } }
+
+/// Starts the steps `s` is ready for, and returns a message for each step that became ready or failed.
+fn tend(mut c: Crew, mut s: State, at: Places, now: u64) -> Vec<Msg> needs { Native, std.sys.Process, std.sys.Fs } {
+    let out: Vec<Msg> = []
+    if c.run != s.run || !(s.screen is .Launch) {
+        c.stop()
+        c.run = s.run
+    }
+    if !(s.screen is .Launch) || !s.has_project() { s.to_start = []; return out }
+    let run = s.run
+    let p = s.projects[s.chosen].clone()
+
+    // Rex steps go one at a time: the first may have to create the session the others join.
+    let rex_busy = false
+    for j in c.jobs { if is_rex(p, j.step) { rex_busy = true } }
+    let later: Vec<u64> = []
+    for i in s.to_start.clone() {
+        if is_rex(p, i) && rex_busy { later.push(i); continue }
+        let why = missing(p, i, at)
+        let pid: u32 = 0
+        if why.is_empty() {
+            let logs = true
+            std.sys.Fs.make_dir_all(at.logs) catch { std.sys.IoError { .. } => { logs = false } }
+            if logs { pid = begin(recipe(p, i, at)) }
+            if pid == 0 { why = if logs { "Couldn’t start" } else { "Can’t write its log" } }
+        }
+        if why.is_empty() {
+            if is_rex(p, i) { rex_busy = true }
+            c.jobs.push(Job { step: i, pid, since: now, turned: now })
+        } else {
+            out.push(.StepFailed { run, step: i, why, detail: "" })
+        }
+    }
+    s.to_start = later
+
+    let kept: Vec<Job> = []
+    for old in c.jobs {
+        let j = old
+        let i = j.step
+        let spent = now - std.num.min(now, j.since)
+        let lately = now - std.num.min(now, j.turned)
+        let code: i32 = if j.pid == 0 { -1 } else { Native.exit_of(j.pid) }
+        if j.checking {
+            if code == 0 { out.push(.StepDone { run, step: i }); continue }
+            if spent > PATIENCE {
+                if code < 0 && j.pid != 0 { Native.let_go(j.pid, 1) }
+                out.push(.StepFailed { run, step: i, why: "Not ready after 3 minutes", detail: "" })
+                continue
+            }
+            if code > 0 {
+                j.pid = 0
+                j.turned = now
+            } else if j.pid != 0 && lately > ONE_CHECK {
+                Native.let_go(j.pid, 1)
+                j.pid = 0
+                j.turned = now
+            } else if j.pid == 0 && lately > SECOND {
+                if check_for(p.steps[i]) is .Some(r) { j.pid = begin(r) }
+                j.turned = now
+            }
+            kept.push(j)
+            continue
+        }
+        if code < 0 {
+            let is_background = p.steps[i].action is .Command { run_in: .Background, .. }
+            if is_background && spent > GRACE && !is_waited_for(p, i) {
+                Native.let_go(j.pid, 0)
+                out.push(.StepDone { run, step: i })
+            } else {
+                kept.push(j)
+            }
+        } else if code > 0 {
+            let detail = last_line(log_path(p, i, at))
+            out.push(.StepFailed { run, step: i, why: if p.steps[i].action is .Command { run_in: .Background, .. } { "Exit code $code" } else { "Couldn’t open" }, detail })
+        } else if check_for(p.steps[i]) is .Some(r) {
+            kept.push(Job { step: i, pid: begin(r), checking: true, since: now, turned: now })
+        } else {
+            out.push(.StepDone { run, step: i })
+        }
+    }
+    c.jobs = kept
+    out
+}

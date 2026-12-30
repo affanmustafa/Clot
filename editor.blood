@@ -1,0 +1,284 @@
+/// The screens that change a project: its details, its steps, the app picker and one step.
+namespace clot
+
+priv fn form() -> ui.Id { ui.key("root").child("form") }
+pub fn name_field() -> ui.Id { form().child("name").child("box").child("field") }
+pub fn line_field() -> ui.Id { form().child("line").child("box").child("field") }
+pub fn step_name_field() -> ui.Id { form().child("step-name").child("box").child("field") }
+pub fn search_field() -> ui.Id { ui.key("root").child("search").child("box").child("field") }
+/// The pop-up button for `c`, which its menu opens over.
+pub fn choice_button(c: Choice) -> ui.Id { form().child("choices").child(if c is .RunIn { "run-in" } else { "after" }).child("button") }
+
+/// The labels of a pop-up menu and the checked one, in menu order.
+pub fn State.menu(s: State, c: Choice) -> (Vec<str>, u64) {
+    let labels: Vec<str> = []
+    match c {
+        .RunIn => {
+            let at: u64 = 0
+            for i in 0..RUN_INS.len() {
+                labels.push(RUN_INS[i].label())
+                if RUN_INS[i] == s.step.run_in { at = i }
+            }
+            (labels, at)
+        }
+        .After => {
+            labels.push("Project starts")
+            for i in 0..s.earlier_steps() { labels.push(s.projects[s.chosen].steps[i].name.clone()) }
+            (labels, if s.step.after is .Some(k) { k + 1 } else { 0 })
+        }
+    }
+}
+
+/// The message for picking item `at` of a pop-up menu.
+pub fn picked(c: Choice, at: u64) -> Msg {
+    match c {
+        .RunIn => .SetRunIn(RUN_INS[at % RUN_INS.len()])
+        .After => .SetAfter(if at == 0 { .None } else { .Some(at - 1) })
+    }
+}
+
+// ---------- Form parts ----------
+
+priv fn field_style(mut v: ui.View<Msg>, p: Palette, left: f32, mono: bool, blank: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(p.well), border: .Some(p.line), pressed_border: .Some(p.focus), border_w: 1.0, radius: 5.0
+        color: .Some(if blank { p.text_3 } else { p.text }), caret_ink: .Some(p.red)
+        font: if mono { ui.Font.sized(12.0, ui.FACE_MONO) } else { ui.Font.sized(13.0, ui.FACE_REGULAR) }
+        pad: ui.Insets { left, right: 10.0, top: 8.0, bottom: 8.0 }
+    })
+}
+
+/// A text field. `hint` shows while it is empty.
+priv fn input(mut v: ui.View<Msg>, label: str, hint: str, value: str, p: Palette, send: |move str| -> Msg, left: f32 = 10.0, mono: bool = false) {
+    let st = field_style(mut v, p, left, mono, value.is_empty())
+    v.stack("box", ui.Box { h: .Fixed { pt: 32.0 } }) { mut v =>
+        let id = v.scope_id().child("field")
+        v.field("field", hint, value, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: st }, send)
+        v.describe_label(label)
+        // The red border marks focus, so the toolkit's own ring goes to a shape too small to draw.
+        let ring = v.style(ui.Style { focus_for: id })
+        v.rect("ring", ui.Box { w: .Fixed { pt: 0.0 }, h: .Fixed { pt: 0.0 }, style: ring })
+    }
+}
+
+/// A label, with `problem` at its right, above whatever `body` declares.
+priv fn labeled(mut v: ui.View<Msg>, key: str, label: str, problem: str, p: Palette, body: |mut ui.View<Msg>| -> ()) {
+    let small = ink(mut v, p.text_2, 12.0, ui.FACE_MEDIUM)
+    let warn = ink(mut v, p.danger, 12.0, ui.FACE_MEDIUM)
+    v.col(key, ui.Box { gap: 6.0 }) { mut v =>
+        v.row("label", ui.Box { h: .Fixed { pt: 16.0 }, align: .Center }) { mut v =>
+            v.text("t", label, small)
+            v.space()
+            if !problem.is_empty() { v.text("problem", problem, warn) }
+        }
+        body(mut v)
+    }
+}
+
+priv fn pop_up(mut v: ui.View<Msg>, c: Choice, label: str, s: State, p: Palette) {
+    let (labels, at) = s.menu(c)
+    let value = if at < labels.len() { labels[at].clone() } else { "" }
+    let st = v.style(ui.Style {
+        bg: .Some(p.well), hover_bg: .Some(p.raised), pressed_bg: .Some(p.raised)
+        border: .Some(p.line), border_w: 1.0, radius: 5.0
+    })
+    let text = ink(mut v, p.text, 13.0)
+    labeled(mut v, if c is .RunIn { "run-in" } else { "after" }, label, "", p) { mut v =>
+        v.row("button", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, style: st, pad: ui.Insets { left: 10.0, right: 8.0 } }) { mut v =>
+            v.on_click(.Ask(.Menu(c)))
+            v.describe_label("$label: $value")
+            v.text("t", short(mut v, value, 13.0, ui.FACE_REGULAR, 260.0), text)
+            v.space()
+            symbol(mut v, "arrows", "chevron.up.chevron.down", 16.0, 10.0, p.text_2)
+        }
+    }
+}
+
+priv fn heading(mut v: ui.View<Msg>, text: str, p: Palette) {
+    let st = ink(mut v, p.text, 20.0, ui.FACE_SEMIBOLD)
+    v.row("heading", ui.Box { h: .Fixed { pt: TITLE_H }, align: .Center, pad: ui.Insets { left: 24.0, right: 24.0, top: 6.0 } }) { mut v => v.text("t", text, st) }
+}
+
+// ---------- Details ----------
+
+fn details_screen(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let d = s.draft
+    v.key(.Escape, ui.Mods {}, if d.deleting { .KeepProject } else { .Back })
+    if !d.deleting { v.key(.Enter, ui.Mods {}, .Save) }
+    bar(mut v, if d.is_new { "New Project" } else { "Project Details" }, p) { mut _v => () }
+    v.col("form", ui.Box { h: .Fill, gap: FIELD_GAP, pad: ui.Insets { left: 24.0, right: 24.0, top: 20.0, bottom: 20.0 } }) { mut v =>
+        labeled(mut v, "name", "Name", s.problem, p) { mut v =>
+            input(mut v, "Name", "Client website", d.name, p) { move t => .SetName(t) }
+        }
+        labeled(mut v, "cover", "Cover", "", p) { mut v =>
+            v.row("covers", ui.Box { gap: 6.0 }) { mut v =>
+                for i in 0..COVERS.len() {
+                    v.row_ix(i, ui.Box { w: .Hug }) { mut v =>
+                        v.on_click(.SetCover(COVERS[i]))
+                        v.describe_label("${COVERS[i]}")
+                        v.describe_radio(COVERS[i] == d.cover)
+                        cover_view(mut v, COVERS[i], COVERS[i] == d.cover, p)
+                    }
+                }
+            }
+        }
+    }
+    foot(mut v, p) { mut v =>
+        if d.deleting {
+            let ask = ink(mut v, p.text, 13.0)
+            v.text("ask", "Delete “${short(mut v, d.name, 13.0, ui.FACE_REGULAR, 200.0)}”? You can’t undo this.", ask)
+            v.space()
+            push(mut v, "keep", "", "Keep Project", .Quiet, p, .KeepProject)
+            push(mut v, "delete", "", "Delete", .Danger, p, .DeleteProject)
+        } else {
+            if !d.is_new { push(mut v, "ask-delete", "", "Delete Project…", .Danger, p, .AskDelete) }
+            v.space()
+            push(mut v, "cancel", "", "Cancel", .Quiet, p, .Back)
+            push(mut v, "save", "", if d.is_new { "Create Project" } else { "Save" }, .Red, p, .Save)
+        }
+    }
+}
+
+// ---------- Steps ----------
+
+fn edit_screen(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let item = s.projects[s.chosen]
+    v.key(.Escape, ui.Mods {}, .Back)
+    v.key(.Enter, ui.Mods {}, .Back)
+    bar(mut v, "Edit Project", p) { mut v => push(mut v, "details", "", "Details…", .Quiet, p, .Details) }
+    let row = v.style(ui.Style { bg: .Some(p.bg), hover_bg: .Some(p.raised), pressed_bg: .Some(p.raised) })
+    let name = ink(mut v, p.text, 13.0, ui.FACE_MEDIUM)
+    let small = ink(mut v, p.text_2, 12.0)
+    let mono = ink(mut v, p.text_2, 12.0, ui.FACE_MONO)
+    project_head(mut v, item, plural(item.steps.len(), "step"), p)
+    if item.steps.len() == 0 {
+        rule(mut v, "line", p)
+        empty(mut v, "No steps yet", "Add the apps and commands this project needs.", EMPTY_H, p)
+    }
+    v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+        for i in 0..item.steps.len() {
+            let step = item.steps[i]
+            let when = when_text(item, step)
+            rule(mut v, "line$i", p)
+            v.row_ix(i, ui.Box { h: .Fixed { pt: STEP_H }, align: .Center, gap: 12.0, style: row, pad: ui.Insets { left: 24.0, right: 16.0 } }) { mut v =>
+                v.on_click(.OpenStep(i))
+                v.describe_label("Edit ${step.name}. $when")
+                step_icon(mut v, step, p)
+                v.text_box("name", short(mut v, step.name, 13.0, ui.FACE_MEDIUM, 178.0), .Fill, .Hug, name)
+                match step.action {
+                    .App { .. } => v.text_box("does", "Open app", .Fill, .Hug, small)
+                    .Command { line, .. } => v.text_box("does", short(mut v, line, 12.0, ui.FACE_MONO, 178.0), .Fill, .Hug, mono)
+                }
+                v.text_box("when", short(mut v, when, 12.0, ui.FACE_REGULAR, 178.0), .Fill, .Hug, small)
+                symbol(mut v, "go", "chevron.right", 12.0, 11.0, p.text_3)
+            }
+        }
+    }
+    foot(mut v, p) { mut v =>
+        push(mut v, "apps", "plus", "Add Apps", .Quiet, p, .AddApps)
+        push(mut v, "command", "plus", "Custom Command", .Quiet, p, .AddCommand)
+        v.space()
+        push(mut v, "done", "", "Done", .Red, p, .Back)
+    }
+}
+
+// ---------- App picker ----------
+
+priv fn tick_box(mut v: ui.View<Msg>, on: bool, p: Palette) {
+    let st = v.style(ui.Style { bg: .Some(if on { p.red } else { p.well }), border: .Some(if on { p.red } else { p.text_3 }), border_w: 1.0, radius: 3.0 })
+    v.row("tick", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        if on { v.system_symbol("check", "checkmark", 14.0, 10.0, 3, .Color { color: hex(0xffffff) }) }
+    }
+}
+
+fn apps_screen(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let n = s.ticked.len()
+    v.key(.Escape, ui.Mods {}, .Back)
+    v.key(.Enter, ui.Mods {}, .Save)
+    bar(mut v, s.projects[s.chosen].name, p) { mut _v => () }
+    heading(mut v, "Add apps", p)
+    v.stack("search", ui.Box { h: .Fixed { pt: SEARCH_H }, pad: ui.Insets { left: 24.0, right: 24.0, bottom: 16.0 } }) { mut v =>
+        input(mut v, "Search installed apps", "Search installed apps", s.query, p, { move t => .SetQuery(t) }, 32.0)
+        v.row("glass", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center }) { mut v =>
+            symbol(mut v, "icon", "magnifyingglass", 16.0, 13.0, p.text_3)
+        }
+    }
+    rule(mut v, "line", p)
+    let name = ink(mut v, p.text, 13.0, ui.FACE_MEDIUM)
+    let small = ink(mut v, p.text_3, 12.0)
+    let found = s.matches()
+    if found.len() == 0 { empty(mut v, "No matching apps", "Use Choose from Finder for an app kept somewhere else.", APPS_H, p) }
+    v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+        for n in 0..found.len() {
+            let item = s.apps[found[n]]
+            let on = s.ticked.contains(item.path)
+            let there = s.in_project(item.path)
+            let bg = if on { p.selected } else { p.bg }
+            let row = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(if on || there { bg } else { p.raised }), pressed_bg: .Some(if there { bg } else { p.selected }) })
+            v.col(item.path, ui.Box {}) { mut v =>
+                v.row("row", ui.Box { h: .Fixed { pt: STEP_H - RULE }, align: .Center, gap: 12.0, style: row, pad: ui.Insets.xy(24.0, 0.0) }) { mut v =>
+                    if !there {
+                        v.on_click(.ToggleApp(item.path.clone()))
+                        v.describe(if on { ui.CHECKED } else { 0 }, "")
+                    }
+                    v.describe_label(if there { "${item.name}, in project" } else { item.name.clone() })
+                    app_icon(mut v, "icon", item.path, 24.0)
+                    v.text_box("name", short(mut v, item.name, 13.0, ui.FACE_MEDIUM, 460.0), .Fill, .Hug, name)
+                    if there { v.text("there", "In project", small) } else { tick_box(mut v, on, p) }
+                }
+                if n + 1 < found.len() { rule(mut v, "line", p) }
+            }
+        }
+    }
+    foot(mut v, p) { mut v =>
+        push(mut v, "finder", "", "Choose from Finder…", .Quiet, p, .Ask(.PickApps))
+        v.space()
+        push(mut v, "cancel", "", "Cancel", .Quiet, p, .Back)
+        push(mut v, "add", "", if n == 0 { "Add Apps" } else { "Add ${plural(n, "App")}" }, .Red, p, .Save, n > 0)
+    }
+}
+
+// ---------- One step ----------
+
+fn step_screen(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let d = s.step
+    let is_new = d.at is .None
+    v.key(.Escape, ui.Mods {}, .Back)
+    v.key(.Enter, ui.Mods {}, .Save)
+    bar(mut v, s.projects[s.chosen].name, p) { mut _v => () }
+    heading(mut v, if is_new { "Custom command" } else { "Edit step" }, p)
+    v.col("form", ui.Box { h: .Fill, gap: FIELD_GAP, pad: ui.Insets { left: 24.0, right: 24.0, bottom: 24.0 } }) { mut v =>
+        if d.is_app {
+            labeled(mut v, "step-name", "Step name", "", p) { mut v =>
+                input(mut v, "Step name", "Open app", d.name, p) { move t => .SetStepName(t) }
+            }
+        } else {
+            labeled(mut v, "line", "Command", s.problem, p) { mut v =>
+                input(mut v, "Command", "pnpm dev", d.line, p, { move t => .SetLine(t) }, 10.0, true)
+            }
+            labeled(mut v, "folder", "Working folder (optional)", "", p) { mut v =>
+                v.row("pick", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    input(mut v, "Working folder", "~/Projects/my-app", d.folder, p) { move t => .SetFolder(t) }
+                    push(mut v, "choose", "", "Choose…", .Quiet, p, .Ask(.PickFolder))
+                }
+            }
+            v.row("choices", ui.Box { gap: 16.0 }) { mut v =>
+                pop_up(mut v, .RunIn, "Run in", s, p)
+                pop_up(mut v, .After, "Start after", s, p)
+            }
+            labeled(mut v, "step-name", "Step name (optional)", "", p) { mut v =>
+                input(mut v, "Step name", "Web server", d.name, p) { move t => .SetStepName(t) }
+            }
+        }
+    }
+    foot(mut v, p) { mut v =>
+        if is_new {
+            push(mut v, "script", "", "Choose Script…", .Quiet, p, .Ask(.PickScript))
+        } else {
+            push(mut v, "remove", "", "Remove Step", .Danger, p, .RemoveStep)
+        }
+        v.space()
+        push(mut v, "cancel", "", "Cancel", .Quiet, p, .Back)
+        push(mut v, "save", "", if is_new { "Add Command" } else { "Save" }, .Red, p, .Save)
+    }
+}

@@ -1,0 +1,499 @@
+/// Projects, their startup steps, and how the app's state changes. Nothing here draws or touches the Mac.
+namespace clot
+
+/// Saved to disk as JSON, along with `Step` and `Project`: renaming a field or case breaks saved files.
+/// What a step does. Opening an app and running a command are separate kinds of step.
+@derive(std.Json)
+pub enum Action {
+    /// `path` is the app's bundle, which also supplies its icon.
+    App { path: str }
+    Command { line: str, folder: str, run_in: RunIn }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum RunIn { Terminal, RexTab, Background }
+
+@derive(std.Json)
+pub struct Step {
+    pub name: str
+    pub action: Action
+    /// Index of the earlier step this one waits for. `.None` starts with the project.
+    pub after: Option<u64> = .None
+}
+
+@derive(std.Json)
+pub struct Project {
+    pub name: str
+    pub cover: Cover
+    pub steps: Vec<Step> = []
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Cover { Folds, Rings, Waves, Drop, Cells, Pulse }
+
+@derive(Copy, Eq, Show)
+pub enum Screen { Projects, Details, Edit, Apps, Step, Launch }
+
+@derive(Copy, Eq, Show)
+pub enum StepState { Waiting, Running, Ready, Failed }
+
+/// A setting chosen from a pop-up menu.
+@derive(Copy, Eq, Show)
+pub enum Choice { RunIn, After }
+
+@derive(Eq, Show)
+pub enum Msg {
+    // Projects
+    Select(u64)
+    Move(i64)
+    Edit(u64)
+    Play(u64)
+    EditChosen
+    PlayChosen
+    NewProject
+    AddExamples
+    /// Cancel, Done, Stop and Escape: leave this screen without saving its form.
+    Back
+    // Project details
+    Details
+    SetName(str)
+    SetCover(Cover)
+    AskDelete
+    KeepProject
+    DeleteProject
+    // Steps
+    AddApps
+    AddCommand
+    OpenStep(u64)
+    SetQuery(str)
+    ToggleApp(str)
+    SetLine(str)
+    SetFolder(str)
+    SetStepName(str)
+    SetRunIn(RunIn)
+    SetAfter(Option<u64>)
+    RemoveStep
+    /// Return, or a form's red button.
+    Save
+    /// Something only the Mac can show: an Open panel or a pop-up menu.
+    Ask(Want)
+    // Launching. `run` tells late news of a stopped launch apart from the current one.
+    StepDone { run: u64, step: u64 }
+    /// `why` is a few words for the step's row. `detail` is the last thing it printed, if anything.
+    StepFailed { run: u64, step: u64, why: str, detail: str }
+    /// Starts the failed steps again.
+    Retry
+    LaunchDone { run: u64 }
+}
+
+/// Work the window loop does after a message, outside `update`.
+@derive(Copy, Eq, Show)
+pub enum Want {
+    ScanApps
+    PickApps
+    PickFolder
+    PickScript
+    Menu(Choice)
+    /// Opens the log of this step.
+    ShowLog(u64)
+    /// Every step is ready: show the project's Rex tabs, if it has any, and hide Clot.
+    Finish
+}
+
+pub struct AppInfo {
+    pub name: str
+    pub path: str
+}
+
+/// The Details form, for a new project or the chosen one.
+pub struct ProjectDraft {
+    pub is_new: bool = true
+    pub name: str = ""
+    pub cover: Cover = .Folds
+    pub deleting: bool = false
+}
+
+/// The step form. `at` is the step being edited, or `.None` for a new command.
+pub struct StepDraft {
+    pub at: Option<u64> = .None
+    pub is_app: bool = false
+    pub name: str = ""
+    pub line: str = ""
+    pub folder: str = ""
+    pub run_in: RunIn = .Terminal
+    pub after: Option<u64> = .None
+}
+
+pub struct State {
+    pub projects: Vec<Project>
+    pub chosen: u64 = 0
+    pub screen: Screen = .Projects
+    pub dark: bool = true
+    pub draft: ProjectDraft = ProjectDraft {}
+    pub step: StepDraft = StepDraft {}
+    /// Every app found on this Mac, the search over them, and the paths ticked so far.
+    pub apps: Vec<AppInfo> = []
+    pub query: str = ""
+    pub ticked: Vec<str> = []
+    /// What is wrong with the open form, shown beside its first field.
+    pub problem: str = ""
+    /// What went wrong reading or saving projects, shown under the list.
+    pub notice: str = ""
+    pub want: Option<Want> = .None
+    /// `projects` differs from the file.
+    pub unsaved: bool = false
+    pub run: u64 = 0
+    pub progress: Vec<StepState> = []
+    /// Why each step failed, or `""`.
+    pub faults: Vec<str> = []
+    /// The step that failed last, and what it printed.
+    pub failed: u64 = 0
+    pub detail: str = ""
+    /// Steps the window loop should start now.
+    pub to_start: Vec<u64> = []
+}
+
+pub const REX_PATH: str = "/Applications/Rex.app"
+
+priv fn app(name: str, bundle: str) -> Step {
+    Step { name: "Open $name", action: .App { path: "/Applications/$bundle.app" } }
+}
+
+priv fn command(name: str, line: str, folder: str, run_in: RunIn, after: u64) -> Step {
+    Step { name: name.clone(), action: .Command { line: line.clone(), folder: folder.clone(), run_in }, after: .Some(after) }
+}
+
+/// Example projects, added only when asked for.
+pub fn samples() -> Vec<Project> {
+    let root = "~/Projects/web-shop"
+    let out: Vec<Project> = []
+    out.push(Project { name: "Web Shop", cover: .Folds, steps: [
+        app("Docker Desktop", "Docker"),
+        command("Start Database", "docker compose up -d --wait", root, .Background, 0),
+        command("API", "npm run dev", "$root/api", .Terminal, 1),
+        command("Website", "npm run dev", "$root/website", .Terminal, 1),
+        command("Worker", "npm start", "$root/worker", .Terminal, 1),
+        app("Slack", "Slack"),
+    ] })
+    out.push(Project { name: "Design Review", cover: .Rings, steps: [app("Blender", "Blender"), app("Cursor", "Cursor"), app("Slack", "Slack")] })
+    out.push(Project { name: "Writing Room", cover: .Waves, steps: [app("Obsidian", "Obsidian"), app("Raindrop.io", "Raindrop.io")] })
+    out
+}
+
+pub fn State.sample(dark: bool) -> State { State { projects: samples(), dark } }
+
+/// The app a step shows beside its name, or `""` for a command outside any app.
+pub fn Step.icon_path(s: Step) -> str {
+    match s.action {
+        .App { path } => path.clone()
+        .Command { run_in, .. } => if run_in is .RexTab { REX_PATH.clone() } else { "" }
+    }
+}
+
+/// Up to `most` different app icons for a project's row, in step order.
+pub fn Project.icon_paths(p: Project, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in p.steps {
+        let path = s.icon_path()
+        if out.len() < most && !path.is_empty() && !out.contains(path) { out.push(move path) }
+    }
+    out
+}
+
+pub fn plural(n: u64, word: str) -> str { if n == 1 { "$n $word" } else { "$n ${word}s" } }
+
+pub fn State.ready_count(s: State) -> u64 {
+    let n: u64 = 0
+    for p in s.progress { if p is .Ready { n += 1 } }
+    n
+}
+
+pub fn RunIn.label(r: RunIn) -> str {
+    match r { .Terminal => "Default terminal", .RexTab => "Rex tab", .Background => "Background" }
+}
+
+pub const RUN_INS: [RunIn; 3] = [RunIn.Terminal, .RexTab, .Background]
+pub const COVERS: [Cover; 6] = [Cover.Folds, .Rings, .Waves, .Drop, .Cells, .Pulse]
+
+pub fn State.has_project(s: State) -> bool { s.chosen < s.projects.len() }
+
+/// How many of the project's steps the open step may wait for: only those before it, so no two wait on each other.
+pub fn State.earlier_steps(s: State) -> u64 {
+    if !s.has_project() { return 0 }
+    s.step.at ?? s.projects[s.chosen].steps.len()
+}
+
+pub fn State.in_project(s: State, path: str) -> bool {
+    if !s.has_project() { return false }
+    for step in s.projects[s.chosen].steps {
+        if step.action is .App { path: p } && p == path { return true }
+    }
+    false
+}
+
+/// Indexes of the apps whose name contains the search text, whatever its case.
+pub fn State.matches(s: State) -> Vec<u64> {
+    let q = s.query.trim().lower()
+    let out: Vec<u64> = []
+    for i in 0..s.apps.len() {
+        if q.is_empty() || s.apps[i].name.lower().contains(q) { out.push(i) }
+    }
+    out
+}
+
+/// The last part of a path.
+fn file_name(path: str) -> str {
+    let parts = path.split("/")
+    parts.pop() ?? ""
+}
+
+/// `/Applications/Slack.app` is `Slack`.
+pub fn app_name(path: str) -> str {
+    let last = file_name(path)
+    if last.ends_with(".app") { last[0..last.len() - 4].clone() } else { last }
+}
+
+/// A command's name when none is typed: its first four words, at most 60 characters.
+pub fn name_from(line: str) -> str {
+    let out = ""
+    let words = line.split_whitespace()
+    for i in 0..words.len() {
+        if i == 4 || out.len() + words[i].len() > 60 { break }
+        if i > 0 { out.push(" ") }
+        out.push(words[i])
+    }
+    if out.is_empty() { "Command" } else { out }
+}
+
+/// Removes step `at`. Steps that waited for it start with the project instead.
+pub fn Project.remove_step(mut p: Project, at: u64) {
+    if at >= p.steps.len() { return }
+    let _ = p.steps.try_remove(at)
+    for step in mut p.steps {
+        if step.after is .Some(k) {
+            step.after = if k == at { .None } else if k > at { .Some(k - 1) } else { .Some(k) }
+        }
+    }
+}
+
+/// Drops waits that could never end, in case a file was edited by hand.
+pub fn Project.repair(mut p: Project) {
+    for i in 0..p.steps.len() {
+        if p.steps[i].after is .Some(k) && k >= i { p.steps[i].after = .None }
+    }
+}
+
+priv fn add_app(mut s: State, path: str) {
+    if !s.has_project() || s.in_project(path) { return }
+    s.projects[s.chosen].steps.push(Step { name: "Open ${app_name(path)}", action: .App { path: path.clone() } })
+    s.unsaved = true
+}
+
+/// Apps picked in the Open panel join the project at once.
+pub fn State.picked_apps(mut s: State, paths: Vec<str>) {
+    for path in paths { if path.ends_with(".app") { add_app(mut s, path) } }
+    if paths.len() > 0 { s.screen = .Edit }
+}
+
+/// A script becomes a command that runs it, quoted for the shell.
+pub fn State.picked_script(mut s: State, path: str) {
+    s.step.line = "'${path.replace("'", "'\\''")}'"
+    if s.step.name.trim().is_empty() { s.step.name = file_name(path) }
+    s.problem = ""
+}
+
+/// Starts every waiting step whose prerequisite is `after`.
+priv fn start_steps(mut s: State, after: Option<u64>) {
+    for i in 0..s.progress.len() {
+        if s.progress[i] is .Waiting && s.projects[s.chosen].steps[i].after == after {
+            s.progress[i] = .Running
+            s.to_start.push(i)
+        }
+    }
+}
+
+priv fn play(mut s: State) {
+    if !s.has_project() { return }
+    let n = s.projects[s.chosen].steps.len()
+    if n == 0 { return }
+    s.run += 1
+    s.screen = .Launch
+    s.progress = Vec.filled(n, StepState.Waiting)
+    s.faults = Vec.filled(n, "")
+    s.detail = ""
+    s.to_start = []
+    start_steps(mut s, .None)
+}
+
+/// Whether the launch can get no further without the user: a step failed and none are starting.
+pub fn State.is_stuck(s: State) -> bool {
+    let failed = false
+    for p in s.progress {
+        if p is .Running { return false }
+        if p is .Failed { failed = true }
+    }
+    failed
+}
+
+priv fn retry(mut s: State) {
+    if !(s.screen is .Launch) { return }
+    s.detail = ""
+    for i in 0..s.progress.len() {
+        if s.progress[i] is .Failed {
+            s.progress[i] = .Running
+            s.faults[i] = ""
+            s.to_start.push(i)
+        }
+    }
+}
+
+priv fn open_details(mut s: State, is_new: bool, mut cmds: ui.Cmds<Msg>) {
+    s.problem = ""
+    s.draft = if is_new || !s.has_project() {
+        ProjectDraft { cover: COVERS[s.projects.len() % COVERS.len()] }
+    } else {
+        ProjectDraft { is_new: false, name: s.projects[s.chosen].name.clone(), cover: s.projects[s.chosen].cover }
+    }
+    s.screen = .Details
+    cmds.focus(name_field())
+}
+
+priv fn save_details(mut s: State) {
+    let name = s.draft.name.trim()
+    if name.is_empty() { s.problem = "Enter a name."; return }
+    for i in 0..s.projects.len() {
+        let same = !s.draft.is_new && i == s.chosen
+        if !same && s.projects[i].name.lower() == name.lower() { s.problem = "Another project has this name."; return }
+    }
+    if s.draft.is_new {
+        let rest = move s.projects
+        s.projects = [Project { name, cover: s.draft.cover }]
+        for p in move rest { s.projects.push(move p) }
+        s.chosen = 0
+    } else {
+        s.projects[s.chosen].name = name
+        s.projects[s.chosen].cover = s.draft.cover
+    }
+    s.unsaved = true
+    s.screen = .Edit
+}
+
+priv fn open_step(mut s: State, at: Option<u64>, mut cmds: ui.Cmds<Msg>) {
+    if !s.has_project() { return }
+    s.problem = ""
+    s.step = StepDraft {}
+    if at is .Some(i) {
+        if i >= s.projects[s.chosen].steps.len() { return }
+        let step = s.projects[s.chosen].steps[i]
+        s.step = match step.action {
+            .App { .. } => StepDraft { at, is_app: true, name: step.name.clone(), after: step.after }
+            .Command { line, folder, run_in } => StepDraft { at, name: step.name.clone(), line: line.clone(), folder: folder.clone(), run_in, after: step.after }
+        }
+    }
+    s.screen = .Step
+    cmds.focus(if s.step.is_app { step_name_field() } else { line_field() })
+}
+
+priv fn save_step(mut s: State) {
+    let name = s.step.name.trim()
+    if s.step.is_app {
+        let .Some(i) = s.step.at else { return }
+        if s.projects[s.chosen].steps[i].action is .App { path } && name.is_empty() { name = "Open ${app_name(path)}" }
+        s.projects[s.chosen].steps[i].name = name
+    } else {
+        let line = s.step.line.trim()
+        if line.is_empty() { s.problem = "Enter a command."; return }
+        if name.is_empty() { name = name_from(line) }
+        let made = Step { name, action: .Command { line, folder: s.step.folder.trim(), run_in: s.step.run_in }, after: s.step.after }
+        if s.step.at is .Some(i) { s.projects[s.chosen].steps[i] = made } else { s.projects[s.chosen].steps.push(made) }
+    }
+    s.unsaved = true
+    s.screen = .Edit
+}
+
+priv fn save_apps(mut s: State) {
+    if s.ticked.len() == 0 { return }
+    for path in s.ticked.clone() { add_app(mut s, path) }
+    s.screen = .Edit
+}
+
+priv fn go_back(mut s: State) {
+    s.run += 1
+    s.problem = ""
+    s.screen = match s.screen {
+        .Apps | .Step => .Edit
+        .Details => if s.draft.is_new { .Projects } else { .Edit }
+        _ => .Projects
+    }
+}
+
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Select(i) => if i < s.projects.len() { s.chosen = i }
+        .Move(by) => {
+            if by < 0 && s.chosen > 0 { s.chosen -= 1 }
+            if by > 0 && s.chosen + 1 < s.projects.len() { s.chosen += 1 }
+        }
+        .Edit(i) => if i < s.projects.len() { s.chosen = i; s.screen = .Edit }
+        .EditChosen => if s.has_project() { s.screen = .Edit }
+        .Play(i) => if i < s.projects.len() { s.chosen = i; play(mut s) }
+        .PlayChosen => play(mut s)
+        .NewProject => open_details(mut s, true, mut cmds)
+        .AddExamples => if s.projects.len() == 0 { s.projects = samples(); s.chosen = 0; s.unsaved = true }
+        .Back => go_back(mut s)
+        .Details => open_details(mut s, false, mut cmds)
+        .SetName(name) => { s.draft.name = name; s.problem = "" }
+        .SetCover(cover) => s.draft.cover = cover
+        .AskDelete => s.draft.deleting = true
+        .KeepProject => s.draft.deleting = false
+        .DeleteProject => if s.draft.deleting && !s.draft.is_new && s.has_project() {
+            let _ = s.projects.try_remove(s.chosen)
+            if s.chosen > 0 && s.chosen >= s.projects.len() { s.chosen -= 1 }
+            s.unsaved = true
+            s.screen = .Projects
+        }
+        .AddApps => if s.has_project() {
+            s.query = ""
+            s.ticked = []
+            s.want = .Some(.ScanApps)
+            s.screen = .Apps
+            cmds.focus(search_field())
+        }
+        .AddCommand => open_step(mut s, .None, mut cmds)
+        .OpenStep(i) => open_step(mut s, .Some(i), mut cmds)
+        .SetQuery(q) => s.query = q
+        .ToggleApp(path) => if s.ticked.contains(path) { s.ticked.retain { p => p != path } } else if !s.in_project(path) { s.ticked.push(path) }
+        .SetLine(line) => { s.step.line = line; s.problem = "" }
+        .SetFolder(folder) => s.step.folder = folder
+        .SetStepName(name) => s.step.name = name
+        .SetRunIn(run_in) => s.step.run_in = run_in
+        .SetAfter(after) => s.step.after = after
+        .RemoveStep => if s.step.at is .Some(i) && s.has_project() {
+            s.projects[s.chosen].remove_step(i)
+            s.unsaved = true
+            s.screen = .Edit
+        }
+        .Save => match s.screen {
+            .Details => save_details(mut s)
+            .Step => save_step(mut s)
+            .Apps => save_apps(mut s)
+            _ => ()
+        }
+        .Ask(want) => s.want = .Some(want)
+        .StepDone { run, step } => {
+            if run != s.run || !(s.screen is .Launch) || step >= s.progress.len() { return }
+            s.progress[step] = .Ready
+            start_steps(mut s, .Some(step))
+            if s.ready_count() == s.progress.len() { cmds.after(std.time.millis(700), .LaunchDone { run }) }
+        }
+        .StepFailed { run, step, why, detail } => {
+            if run != s.run || !(s.screen is .Launch) || step >= s.progress.len() { return }
+            s.progress[step] = .Failed
+            s.faults[step] = why
+            s.failed = step
+            s.detail = detail
+        }
+        .Retry => retry(mut s)
+        .LaunchDone { run } => if run == s.run && s.screen is .Launch { s.screen = .Projects; s.want = .Some(.Finish) }
+    }
+}

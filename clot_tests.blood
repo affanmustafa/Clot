@@ -1,0 +1,554 @@
+namespace clot
+
+priv fn on_test(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, move msg, mut cmds)
+    move cmds
+}
+
+priv fn open_scene(s: State) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(256, WIDTH, window_height(s))
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    move w
+}
+
+priv fn step(s: State, mut w: ui.Scene<Msg>) {
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+}
+
+priv fn row_id(i: u64) -> ui.Id { ui.key("root").child("list").index(i) }
+
+test "arrow keys move the choice and stop at both ends" {
+    let s = State.sample(true)
+    let w = open_scene(s)
+    w.input_with(mut s, .Key { key: .Up }, draw, on_test)
+    assert s.chosen == 0
+    for _ in 0..5 { w.input_with(mut s, .Key { key: .Down }, draw, on_test) }
+    assert s.chosen == 2
+}
+
+test "a click chooses a row without starting it" {
+    let s = State.sample(true)
+    let w = open_scene(s)
+    w.input_with(mut s, .Activate { id: row_id(1) }, draw, on_test)
+    assert s.chosen == 1
+    assert s.screen is .Projects
+}
+
+test "Play and Edit on an unchosen row act on that row" {
+    let s = State.sample(true)
+    let w = open_scene(s)
+    w.input_with(mut s, .Activate { id: row_id(2).child("play") }, draw, on_test)
+    assert s.chosen == 2
+    assert s.screen is .Launch
+    let t = State.sample(true)
+    let x = open_scene(t)
+    x.input_with(mut t, .Activate { id: row_id(1).child("edit") }, draw, on_test)
+    assert t.chosen == 1
+    assert t.screen is .Edit
+}
+
+test "Return plays the chosen project, even after a click focused another row" {
+    let s = State.sample(true)
+    let w = open_scene(s)
+    w.input_with(mut s, .Activate { id: row_id(2) }, draw, on_test)
+    step(s, mut w)
+    w.input_with(mut s, .Key { key: .Up }, draw, on_test)
+    step(s, mut w)
+    w.input_with(mut s, .Key { key: .Enter }, draw, on_test)
+    assert s.chosen == 1
+    assert s.screen is .Launch
+}
+
+test "E edits and Escape goes back" {
+    let s = State.sample(true)
+    let w = open_scene(s)
+    w.input_with(mut s, .Key { key: .Char { ch: 'e' } }, draw, on_test)
+    assert s.screen is .Edit
+    step(s, mut w)
+    w.input_with(mut s, .Key { key: .Escape }, draw, on_test)
+    assert s.screen is .Projects
+}
+
+test "a double-click on a row plays it" {
+    let s = State.sample(true)
+    let w = open_scene(s)
+    let r = w.rect_of(row_id(1)).get()?
+    let (x, y) = (r.x + 260.0, r.y + r.h * 0.5)
+    for _ in 0..2 {
+        w.input_with(mut s, .Down { x, y }, draw, on_test)
+        w.input_with(mut s, .Up { x, y }, draw, on_test)
+        step(s, mut w)
+    }
+    assert s.chosen == 1
+    assert s.screen is .Launch
+}
+
+test "a launch starts each step only after the one it waits for" {
+    let s = State.sample(true)
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .PlayChosen, mut cmds)
+    let run = s.run
+    assert s.progress == [StepState.Running, .Waiting, .Waiting, .Waiting, .Waiting, .Running]
+    update(mut s, .StepDone { run, step: 0 }, mut cmds)
+    assert s.progress == [StepState.Ready, .Running, .Waiting, .Waiting, .Waiting, .Running]
+    update(mut s, .StepDone { run, step: 1 }, mut cmds)
+    assert s.progress == [StepState.Ready, .Ready, .Running, .Running, .Running, .Running]
+    for i in 2u64..6u64 { update(mut s, .StepDone { run, step: i }, mut cmds) }
+    assert s.ready_count() == 6
+    update(mut s, .LaunchDone { run }, mut cmds)
+    assert s.screen is .Projects
+}
+
+test "late timers from a stopped launch are ignored" {
+    let s = State.sample(true)
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .PlayChosen, mut cmds)
+    let old = s.run
+    update(mut s, .Back, mut cmds)
+    update(mut s, .PlayChosen, mut cmds)
+    update(mut s, .StepDone { run: old, step: 0 }, mut cmds)
+    update(mut s, .LaunchDone { run: old }, mut cmds)
+    assert s.ready_count() == 0
+    assert s.screen is .Launch
+}
+
+test "a project row shows each app once, in step order" {
+    let all = samples()
+    assert all[0].icon_paths(3) == ["/Applications/Docker.app", "/Applications/Slack.app"]
+    assert all[0].icon_paths(1).len() == 1
+    assert when_text(all[0], all[0].steps[2]) == "After Start Database"
+    assert when_text(all[0], all[0].steps[5]) == "At start"
+}
+
+test "the window is as tall as its rows" {
+    let s = State.sample(true)
+    let w = open_scene(s)
+    let last = w.rect_of(row_id(2)).get()?
+    assert last.y + last.h + RULE + FOOT_H == window_height(s)
+}
+
+test "the real loop routes keys, starts a project, and resizes the window" {
+    provide { ui.WindowHost, Native, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.test.TempDir.with_prefix("clot")?
+        defer std.test.TempDir.close_quiet(move t)
+        let at = test_places(std.test.TempDir.path(t))
+        // The first project would open real apps, so only the second, made of harmless commands, is played.
+        let s = State.sample(true)
+        s.projects[1] = Project { name: "Harmless", cover: .Drop, steps: [quick("echo one", .None), quick("echo two", .Some(0)), quick("echo three", .Some(0))] }
+        let crew = Crew {}
+        let home = window_height(s)
+        let sh = ui.Window.open(WIDTH, home, "Clot", .Dark, .Headless { scale: .Retina2x })
+        assert sh.is_open()
+        let w = ui.Scene.open<Msg>(256, WIDTH, home)
+        let down: i32 = 63233
+        assert sh.post_event(ui.engine.EV_KEY, 0, down, 0)
+        assert turn(mut sh, mut w, mut s, mut crew, at)
+        assert s.chosen == 1
+        assert sh.post_event(ui.engine.EV_KEY, 0, 13, 0)
+        assert turn(mut sh, mut w, mut s, mut crew, at)
+        assert s.screen is .Launch
+        assert sh.pixel_size().h.to_f32() == window_height(s) * 2.0
+        let began = ui.WindowHost.now_ns()
+        while s.screen is .Launch && ui.WindowHost.now_ns() - began < 15 * SECOND { assert turn(mut sh, mut w, mut s, mut crew, at) }
+        assert s.screen is .Projects
+        assert crew.jobs.len() == 0
+        assert last_line(log_path(s.projects[1], 2, at)) == "three"
+        assert sh.pixel_size().h.to_f32() == home * 2.0
+        // A letter key arrives as typed text.
+        let e: i32 = 101
+        assert sh.post_event(ui.engine.EV_TEXT, 0, 0, e)
+        assert turn(mut sh, mut w, mut s, mut crew, at)
+        assert s.screen is .Edit
+        assert sh.post_event(ui.engine.EV_QUIT, 0, 0, 0)
+        assert !turn(mut sh, mut w, mut s, mut crew, at)
+        sh.close()
+    }
+}
+
+priv fn send(mut s: State, move msg: Msg) {
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, move msg, mut cmds)
+}
+
+/// Types `text` into whatever has focus, as the keyboard would.
+priv fn type_text(mut s: State, mut w: ui.Scene<Msg>, text: str) {
+    w.input_with(mut s, .Commit { text: text.clone() }, draw, on_test)
+    step(s, mut w)
+}
+
+test "New Project: typing a name and pressing Return creates it first in the list" {
+    let s = State.sample(true)
+    let w = open_scene(s)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("bar").child("new") }, draw, on_test)
+    step(s, mut w)
+    assert s.screen is .Details
+    type_text(mut s, mut w, "Client website")
+    assert s.draft.name == "Client website"
+    w.input_with(mut s, .Key { key: .Enter }, draw, on_test)
+    assert s.screen is .Edit
+    assert s.projects.len() == 4
+    assert s.projects[0].name == "Client website"
+    assert s.chosen == 0
+    assert s.unsaved
+}
+
+test "a project needs a name of its own" {
+    let s = State.sample(true)
+    send(mut s, .NewProject)
+    send(mut s, .Save)
+    assert s.problem == "Enter a name."
+    send(mut s, .SetName(" writing ROOM "))
+    assert s.problem == ""
+    send(mut s, .Save)
+    assert s.problem == "Another project has this name."
+    assert s.projects.len() == 3
+    // Saving a project under its own name is fine.
+    send(mut s, .Back)
+    send(mut s, .Details)
+    send(mut s, .Save)
+    assert s.screen is .Edit
+}
+
+test "Escape leaves a form without changing the project" {
+    let s = State.sample(true)
+    send(mut s, .Details)
+    let w = open_scene(s)
+    w.input_with(mut s, .Focus { id: name_field() }, draw, on_test)
+    type_text(mut s, mut w, "zzz")
+    w.input_with(mut s, .Key { key: .Escape }, draw, on_test)
+    assert s.screen is .Edit
+    assert s.projects[0].name == "Web Shop"
+    assert !s.unsaved
+}
+
+test "deleting a project takes two clicks" {
+    let s = State.sample(true)
+    send(mut s, .Select(2))
+    send(mut s, .Details)
+    send(mut s, .DeleteProject)
+    assert s.projects.len() == 3
+    send(mut s, .AskDelete)
+    send(mut s, .DeleteProject)
+    assert s.projects.len() == 2
+    assert s.chosen == 1
+    assert s.screen is .Projects
+}
+
+test "ticked apps survive a new search and join the project once" {
+    let s = State.sample(true)
+    send(mut s, .Select(2))
+    send(mut s, .AddApps)
+    assert s.want == .Some(.ScanApps)
+    s.want = .None
+    s.apps = [AppInfo { name: "Blender", path: "/Applications/Blender.app" }, AppInfo { name: "Obsidian", path: "/Applications/Obsidian.app" }, AppInfo { name: "Slack", path: "/Applications/Slack.app" }]
+    let w = open_scene(s)
+    w.input_with(mut s, .Focus { id: search_field() }, draw, on_test)
+    type_text(mut s, mut w, "BLEN")
+    assert s.matches() == [0u64]
+    let list = ui.key("root").child("list")
+    w.input_with(mut s, .Activate { id: list.child("/Applications/Blender.app").child("row") }, draw, on_test)
+    step(s, mut w)
+    w.input_with(mut s, .Focus { id: search_field() }, draw, on_test)
+    for _ in 0..4 { w.input_with(mut s, .Key { key: .Backspace }, draw, on_test); step(s, mut w) }
+    type_text(mut s, mut w, "sla")
+    assert s.query == "sla"
+    w.input_with(mut s, .Activate { id: list.child("/Applications/Slack.app").child("row") }, draw, on_test)
+    send(mut s, .ToggleApp("/Applications/Obsidian.app"))
+    assert s.ticked.len() == 2
+    step(s, mut w)
+    w.input_with(mut s, .Key { key: .Enter }, draw, on_test)
+    assert s.screen is .Edit
+    assert s.projects[2].steps.len() == 4
+    assert s.projects[2].steps[2].name == "Open Blender"
+}
+
+test "a command needs a line, and is named after it" {
+    let s = State.sample(true)
+    send(mut s, .AddCommand)
+    send(mut s, .Save)
+    assert s.problem == "Enter a command."
+    send(mut s, .SetLine("  docker compose up -d --build web "))
+    send(mut s, picked(.RunIn, 1))
+    send(mut s, picked(.After, 2))
+    send(mut s, .Save)
+    let made = s.projects[0].steps[6]
+    assert made.name == "docker compose up -d"
+    assert made.after == .Some(1)
+    assert made.action is .Command { line: "docker compose up -d --build web", run_in: .RexTab, .. }
+}
+
+test "an edited step keeps its place and can only wait for earlier ones" {
+    let s = State.sample(true)
+    send(mut s, .OpenStep(2))
+    let (labels, at) = s.menu(.After)
+    assert labels == ["Project starts", "Open Docker Desktop", "Start Database"]
+    assert at == 2
+    send(mut s, .SetStepName("Backend"))
+    send(mut s, .Save)
+    assert s.projects[0].steps[2].name == "Backend"
+    assert s.projects[0].steps.len() == 6
+}
+
+test "removing a step frees the ones that waited for it" {
+    let s = State.sample(true)
+    send(mut s, .OpenStep(1))
+    send(mut s, .RemoveStep)
+    let steps = s.projects[0].steps
+    assert steps.len() == 5
+    for step in steps { assert step.after is .None }
+    let t = State.sample(true)
+    send(mut t, .OpenStep(0))
+    send(mut t, .RemoveStep)
+    assert t.projects[0].steps[0].after is .None
+    assert t.projects[0].steps[1].after == .Some(0)
+}
+
+test "Open panel answers" {
+    let s = State.sample(true)
+    send(mut s, .AddApps)
+    s.picked_apps(["/Users/me/Tools/Odd.app", "/Applications/Slack.app", "/etc/hosts"])
+    assert s.projects[0].steps.len() == 7
+    assert s.projects[0].steps[6].name == "Open Odd"
+    assert s.screen is .Edit
+    send(mut s, .AddCommand)
+    s.picked_script("/Users/me/it's here/start.sh")
+    assert s.step.line == "'/Users/me/it'\\''s here/start.sh'"
+    assert s.step.name == "start.sh"
+    assert with_tilde("/Users/me/work", "/Users/me") == "~/work"
+    assert with_tilde("/Users/meg/work", "/Users/me") == "/Users/meg/work"
+}
+
+test "the first run has no projects, and examples only on request" {
+    let s = State { projects: [] }
+    let w = open_scene(s)
+    w.input_with(mut s, .Key { key: .Enter }, draw, on_test)
+    w.input_with(mut s, .Key { key: .Char { ch: 'e' } }, draw, on_test)
+    assert s.screen is .Projects
+    w.input_with(mut s, .Activate { id: ui.key("root").child("examples").child("add") }, draw, on_test)
+    assert s.projects.len() == 3
+}
+
+test "every screen lays out inside its window" {
+    let screens: Vec<Msg> = [.Back, .NewProject, .Details, .EditChosen, .AddApps, .AddCommand, .OpenStep(0), .OpenStep(1), .PlayChosen]
+    for msg in move screens {
+        let s = State.sample(false)
+        send(mut s, move msg)
+        let w = open_scene(s)
+        let foot = w.rect_of(ui.key("root").child("foot")).get()?
+        assert foot.y + foot.h == window_height(s)
+        assert foot.h == FOOT_H
+    }
+}
+
+test "projects come back from disk as they were saved" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.test.TempDir.with_prefix("clot")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.join("Application Support/Clot")?
+        assert load(dir).projects.len() == 0
+        assert load(dir).notice == ""
+        assert save(dir, samples()) == ""
+        let back = load(dir)
+        assert std.json.encode(back.projects) == std.json.encode(samples())
+        assert back.can_save
+    }
+}
+
+test "a damaged file is kept, and a newer one is left alone" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.test.TempDir.with_prefix("clot")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = std.test.TempDir.path(t)
+        std.sys.Fs.write("$dir/projects.json", std.bytes.of_str("{ oops"))?
+        let bad = load(dir)
+        assert bad.can_save && !bad.notice.is_empty()
+        assert std.sys.Fs.read_text("$dir/projects-damaged-1.json")? == "{ oops"
+        std.sys.Fs.write("$dir/projects.json", std.bytes.of_str("{\"format\":2,\"projects\":[]}"))?
+        assert !load(dir).can_save
+        assert std.sys.Fs.exists("$dir/projects.json")?
+    }
+}
+
+test "a hand-edited step can't wait for itself or a later one" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.test.TempDir.with_prefix("clot")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = std.test.TempDir.path(t)
+        let odd = samples()
+        odd[1].steps[0].after = .Some(2)
+        odd[1].steps[1].after = .Some(1)
+        assert save(dir, odd) == ""
+        let back = load(dir)
+        assert back.projects[1].steps[0].after is .None
+        assert back.projects[1].steps[1].after is .None
+    }
+}
+
+test "apps are found one folder down, never inside another app" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.test.TempDir.with_prefix("clot")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = std.test.TempDir.path(t)
+        for path in ["zed.app/Contents/Helper.app", "Alpha.app", "Utilities/Terminal.app", "Utilities/Deep/No.app", ".Hidden.app", "Notes"] {
+            std.sys.Fs.make_dir_all("$dir/$path")?
+        }
+        let names: Vec<str> = [a.name.clone() for a in find_apps([dir.clone(), "$dir/missing"])]
+        assert names == ["Alpha", "Terminal", "zed"]
+    }
+}
+
+test "a change is on disk after one save, and a failed save says so" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.test.TempDir.with_prefix("clot")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = std.test.TempDir.path(t)
+        let s = State.sample(true)
+        send(mut s, .OpenStep(5))
+        send(mut s, .RemoveStep)
+        keep(mut s, dir)
+        assert !s.unsaved && s.notice == ""
+        assert load(dir).projects[0].steps.len() == 5
+        // A file stands where the folder should go.
+        keep(mut s, "$dir/projects.json/nope")
+        assert !s.notice.is_empty()
+    }
+}
+
+priv fn test_places(dir: str) -> Places { Places { home: dir.clone(), shell: "/bin/sh", exe: "/usr/bin/true", logs: "$dir/logs" } }
+
+priv fn quick(line: str, after: Option<u64>) -> Step {
+    Step { name: line.clone(), action: .Command { line: line.clone(), folder: "", run_in: .Background }, after }
+}
+
+priv fn one_project(steps: Vec<Step>) -> State {
+    let s = State.sample(true)
+    s.projects = [Project { name: "Test", cover: .Drop, steps: steps.clone() }]
+    s
+}
+
+/// Runs the launch until nothing is starting, for at most 15 seconds.
+priv fn settle(mut s: State, mut c: Crew, at: Places) needs { Native, std.sys.Process, std.sys.Fs, ui.WindowHost } {
+    let began = ui.WindowHost.now_ns()
+    while c.is_busy(s) && ui.WindowHost.now_ns() - began < 15 * SECOND {
+        for news in tend(mut c, mut s, at, ui.WindowHost.now_ns()) { send(mut s, news.clone()) }
+    }
+}
+
+test "a failed step says why, holds back what waits for it, and can be tried again" {
+    provide { ui.WindowHost, Native, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.test.TempDir.with_prefix("clot")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = std.test.TempDir.path(t)
+        let at = test_places(dir)
+        let s = one_project([quick("echo it is off >&2; test -e on || exit 7", .None), quick("echo hi", .Some(0)), quick("pwd", .None)])
+        let c = Crew {}
+        send(mut s, .PlayChosen)
+        settle(mut s, mut c, at)
+        assert s.progress == [StepState.Failed, .Waiting, .Ready]
+        assert s.faults[0] == "Exit code 7"
+        assert s.detail == "it is off"
+        assert s.is_stuck()
+        std.sys.Fs.write("$dir/on", std.bytes.of_str(""))?
+        send(mut s, .Retry)
+        assert s.progress == [StepState.Running, .Waiting, .Ready] && !s.is_stuck()
+        settle(mut s, mut c, at)
+        assert s.ready_count() == 3
+    }
+}
+
+test "a missing app or folder fails without running anything" {
+    provide { ui.WindowHost, Native, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.test.TempDir.with_prefix("clot")?
+        defer std.test.TempDir.close_quiet(move t)
+        let at = test_places(std.test.TempDir.path(t))
+        let lost = Step { name: "Lost", action: .Command { line: "echo hi", folder: "~/nowhere", run_in: .Background } }
+        let s = one_project([Step { name: "Open Gone", action: .App { path: "/Applications/Gone Away.app" } }, lost])
+        let c = Crew {}
+        send(mut s, .PlayChosen)
+        settle(mut s, mut c, at)
+        assert s.faults == ["App not found", "Folder not found"]
+    }
+}
+
+test "a server counts as ready once it keeps running, unless a step waits for it to finish" {
+    provide { ui.WindowHost, Native, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.test.TempDir.with_prefix("clot")?
+        defer std.test.TempDir.close_quiet(move t)
+        let at = test_places(std.test.TempDir.path(t))
+        let s = one_project([quick("sleep 20", .None), quick("sleep 20", .None), quick("echo hi", .Some(1))])
+        let c = Crew {}
+        send(mut s, .PlayChosen)
+        assert tend(mut c, mut s, at, SECOND).len() == 0
+        assert c.jobs.len() == 2
+        let server = c.jobs[0].pid
+        let waited = c.jobs[1].pid
+        let run = s.run
+        assert tend(mut c, mut s, at, 5 * SECOND) == [Msg.StepDone { run, step: 0 }]
+        assert c.jobs.len() == 1
+        // Stopping the launch ends the command still being waited for, and leaves the server alone.
+        send(mut s, .Back)
+        assert tend(mut c, mut s, at, 6 * SECOND).len() == 0
+        assert c.jobs.len() == 0
+        let began = ui.WindowHost.now_ns()
+        while is_alive(waited) && ui.WindowHost.now_ns() - began < 5 * SECOND {}
+        assert !is_alive(waited)
+        assert is_alive(server)
+        Native.let_go(server, 1)
+    }
+}
+
+priv fn is_alive(pid: u32) -> bool needs { std.sys.Process } {
+    std.sys.Process.kill(pid.to_u64(), 0) catch { std.os.Errno { .. } => { return false } }
+    true
+}
+
+test "Rex tabs open one at a time, because the first may create their session" {
+    provide { ui.WindowHost, Native, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.test.TempDir.with_prefix("clot")?
+        defer std.test.TempDir.close_quiet(move t)
+        let at = test_places(std.test.TempDir.path(t))
+        let s = one_project([rex_step("API"), rex_step("Web"), quick("echo hi", .None)])
+        let c = Crew {}
+        send(mut s, .PlayChosen)
+        let _ = tend(mut c, mut s, at, SECOND)
+        assert c.jobs.len() == 2
+        assert s.to_start == [1]
+        settle(mut s, mut c, at)
+        assert s.ready_count() == 3
+    }
+}
+
+priv fn rex_step(name: str) -> Step { Step { name: name.clone(), action: .Command { line: "true", folder: "", run_in: .RexTab } } }
+
+test "Docker Desktop is ready when its engine answers, other apps once open" {
+    let p = samples()[0].clone()
+    assert check_for(p.steps[0]) is .Some(_)
+    assert check_for(p.steps[5]) is .None
+}
+
+test "names and folders with spaces and quotes stay whole" {
+    let at = test_places("/Users/me")
+    let p = Project { name: "A/B", cover: .Drop, steps: [
+        Step { name: "it's", action: .Command { line: "echo 'a b' $$HOME", folder: "~/My Code", run_in: .Terminal } }
+    ] }
+    let r = recipe(p, 0, at)
+    assert r.args[0] == "/Users/me/logs/A-B - 1 it's.log"
+    assert r.args[1].contains("cd '/Users/me/My Code' || exit 1")
+    assert r.args[1].contains("CLOT_LINE='echo '\\''a b'\\'' $$HOME' '/bin/sh'")
+    assert full_path("", "/Users/me") == "/Users/me"
+    assert full_path("/tmp", "/Users/me") == "/tmp"
+    assert full_path("code", "/Users/me") == "/Users/me/code"
+}
+
+test "Rex's answer tells a running tab from a finished one" {
+    assert is_running("{\"last_exit\":null,\"home\":\"/\"}")
+    assert !is_running("{\"last_exit\":{\"exit_code\":3,\"error\":\"exit status 3\"},\"home\":\"/\"}")
+    assert has_ended("{\"last_exit\":{\"exit_code\":0}}")
+    assert !is_running("nonsense") && !has_ended("nonsense")
+}
+
+test "terminal colors stay out of the message under the list" {
+    assert plain("\u{1b}[31mError:\u{1b}[0m no engine\r") == "Error: no engine"
+}

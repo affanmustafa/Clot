@@ -1,0 +1,309 @@
+/// The project chooser and launch screens, and the parts every screen shares.
+namespace clot
+
+/// The content height a screen needs, so the window is never taller than what it shows.
+pub fn window_height(s: State) -> f32 {
+    let rows = s.projects.len().to_f32()
+    let steps = if s.has_project() { s.projects[s.chosen].steps.len().to_f32() } else { 0.0 }
+    let body = match s.screen {
+        .Projects => if rows > 0.0 { std.num.min(rows * PROJECT_H + (rows - 1.0) * RULE, LIST_MAX) } else { EMPTY_H + 44.0 }
+        .Details => DETAILS_H
+        .Edit => HEAD_H + (if steps > 0.0 { std.num.min(steps * (STEP_H + RULE), LIST_MAX) } else { EMPTY_H + RULE })
+        .Apps => TITLE_H + SEARCH_H + RULE + APPS_H
+        .Step => TITLE_H + 24.0 + (if s.step.is_app { FIELD_H } else { FIELD_H * 4.0 + FIELD_GAP * 3.0 })
+        .Launch => HEAD_H + std.num.min(steps * (STEP_H + RULE), LIST_MAX)
+    }
+    BAR_H + RULE + body + RULE + FOOT_H
+}
+
+/// `text` cut to fit `width` points, ending in "…" when something was left out.
+fn short(mut v: ui.View<Msg>, text: str, size: f32, face: u8, width: f32) -> str {
+    let full = v.measure_text(text, ui.Font.sized(size, face))
+    if full <= width || full <= 0.0 { return text.clone() }
+    let keep = (text.len().to_f32() * (width - size) / full * 0.96).to_u64()
+    let end: u64 = 0
+    while end < text.len() {
+        let next = text.next_grapheme(end)
+        if next > keep || next <= end { break }
+        end = next
+    }
+    "${text[0..end].trim_end()}…"
+}
+
+fn ink(mut v: ui.View<Msg>, color: ui.Color, size: f32, face: u8 = ui.FACE_REGULAR) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font: ui.Font.sized(size, face), text_trim: .Cap })
+}
+
+fn rule(mut v: ui.View<Msg>, key: str, p: Palette) {
+    let st = v.style(ui.Style { bg: .Some(p.line) })
+    v.rect(key, ui.Box { h: .Fixed { pt: RULE }, style: st })
+}
+
+fn symbol(mut v: ui.View<Msg>, key: str, name: str, box_pt: f32, size: f32, color: ui.Color) {
+    v.system_symbol(key, name, box_pt, size, 1, .Color { color })
+    v.decorative()
+}
+
+@derive(Copy, Eq)
+enum Look { Quiet, Red, Danger }
+
+/// A push button. A `symbol` other than `""` shows before its text. When `on` is false it is dimmed and inert.
+fn push(mut v: ui.View<Msg>, key: str, icon: str, text: str, look: Look, p: Palette, move msg: Msg, on: bool = true) {
+    let red = look is .Red
+    let color = match look { .Red => hex(0xffffff), .Danger => p.danger, .Quiet => p.text }
+    let st = v.style(ui.Style {
+        bg: .Some(if red { p.red } else { p.raised })
+        hover_bg: .Some(if red { p.red_hover } else { p.pressed })
+        pressed_bg: .Some(if red { p.red_press } else { p.pressed })
+        border: .Some(if red { p.red } else { p.line }), border_w: 1.0, radius: 5.0
+        opacity: if on { 1.0 } else { 0.4 }
+    })
+    let label = ink(mut v, color, 13.0, ui.FACE_MEDIUM)
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, gap: 6.0, style: st, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        if on { v.on_click(move msg) }
+        v.describe_label(text)
+        if !icon.is_empty() { symbol(mut v, "icon", icon, 14.0, 12.0, color) }
+        v.text("t", text, label)
+    }
+}
+
+/// The strip behind the native window buttons: the mark, where you are, and at most one button.
+fn bar(mut v: ui.View<Msg>, title: str, p: Palette, action: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { bg: .Some(p.sunken) })
+    v.row("bar", ui.Box { h: .Fixed { pt: BAR_H }, align: .Center, gap: 8.0, style: st, pad: ui.Insets { left: LIGHTS_W, right: 12.0 } }) { mut v =>
+        drop_view(mut v, "mark", 20.0, p.red)
+        let t = ink(mut v, p.text, 13.0, ui.FACE_SEMIBOLD)
+        v.text("title", short(mut v, title, 13.0, ui.FACE_SEMIBOLD, 380.0), t)
+        v.describe_heading()
+        v.space()
+        action(mut v)
+    }
+    rule(mut v, "bar-line", p)
+}
+
+fn foot(mut v: ui.View<Msg>, p: Palette, body: |mut ui.View<Msg>| -> ()) {
+    rule(mut v, "foot-line", p)
+    let st = v.style(ui.Style { bg: .Some(p.sunken) })
+    v.row("foot", ui.Box { h: .Fixed { pt: FOOT_H }, align: .Center, gap: 8.0, style: st, pad: ui.Insets { left: 16.0, right: 12.0 } }) { mut v => body(mut v) }
+}
+
+/// Two centered lines where a list would be.
+fn empty(mut v: ui.View<Msg>, title: str, text: str, height: f32, p: Palette) {
+    let name = ink(mut v, p.text, 13.0, ui.FACE_SEMIBOLD)
+    let small = ink(mut v, p.text_2, 13.0)
+    v.col("empty", ui.Box { h: .Fixed { pt: height }, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+        v.text("title", title, name)
+        v.text("text", text, small)
+    }
+}
+
+priv fn key_hint(mut v: ui.View<Msg>, key: str, keys: str, does: str, p: Palette) {
+    let cap = v.style(ui.Style { bg: .Some(p.raised), border: .Some(p.line), border_w: 1.0, radius: 3.0, pad: ui.Insets.xy(4.0, 0.0) })
+    let k = ink(mut v, p.text, 11.0, ui.FACE_MEDIUM)
+    let d = ink(mut v, p.text_2, 11.0)
+    v.row(key, ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+        v.row("cap", ui.Box { w: .Hug, h: .Fixed { pt: 16.0 }, align: .Center, style: cap }) { mut v => v.text("k", keys, k) }
+        v.text("d", does, d)
+    }
+}
+
+fn app_icon(mut v: ui.View<Msg>, key: str, path: str, side: f32) {
+    v.icon(key, path, ui.Size { w: side, h: side }, ui.IconSpec { kind: .File, tint: .Native { alpha: 1.0 } })
+    v.decorative()
+}
+
+// ---------- Projects ----------
+
+priv fn project_row(mut v: ui.View<Msg>, i: u64, item: Project, on: bool, p: Palette) {
+    let row = v.style(ui.Style {
+        bg: .Some(if on { p.selected } else { p.bg })
+        hover_bg: .Some(if on { p.selected } else { p.raised })
+        pressed_bg: .Some(p.selected)
+    })
+    let name = ink(mut v, p.text, 15.0, ui.FACE_SEMIBOLD)
+    let small = ink(mut v, p.text_2, 12.0)
+    v.row_ix(i, ui.Box { h: .Fixed { pt: PROJECT_H }, align: .Center, gap: 12.0, style: row, pad: ui.Insets { left: 16.0, right: 12.0 } }) { mut v =>
+        v.on_click(.Select(i))
+        v.describe_label("${item.name}, ${plural(item.steps.len(), "step")}")
+        v.describe_radio(on)
+        cover_view(mut v, item.cover, on, p)
+        v.col("words", ui.Box { gap: 3.5 }) { mut v =>
+            v.text("name", short(mut v, item.name, 15.0, ui.FACE_SEMIBOLD, 300.0), name)
+            v.text("steps", plural(item.steps.len(), "step"), small)
+        }
+        v.row("icons", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+            let paths = item.icon_paths(3)
+            for n in 0..paths.len() { app_icon(mut v, "app$n", paths[n], 24.0) }
+        }
+        let more = v.style(ui.Style { hover_bg: .Some(p.pressed), pressed_bg: .Some(p.pressed), radius: 5.0 })
+        v.row("edit", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: more }) { mut v =>
+            v.on_click(.Edit(i))
+            v.describe_label("Edit ${item.name}")
+            symbol(mut v, "dots", "ellipsis", 16.0, 13.0, p.text_2)
+        }
+        play_button(mut v, i, item, on, p)
+    }
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
+        if e.kind is .Down { button: .Left, clicks: 2 } { .Send(.Play(i)) } else { .Pass }
+    }
+}
+
+priv fn play_button(mut v: ui.View<Msg>, i: u64, item: Project, on: bool, p: Palette) {
+    let ready = item.steps.len() > 0
+    let color = if on { hex(0xffffff) } else { p.text_2 }
+    let st = v.style(ui.Style {
+        bg: .Some(if on { p.red } else { p.bg.with_alpha(0.0) })
+        hover_bg: .Some(if on { p.red_hover } else { p.pressed })
+        pressed_bg: .Some(if on { p.red_press } else { p.pressed })
+        border: .Some(if on { p.red } else { p.edge }), border_w: 1.0, radius: 5.0
+        opacity: if ready { 1.0 } else { 0.4 }
+    })
+    let label = ink(mut v, color, 13.0, ui.FACE_SEMIBOLD)
+    v.row("play", ui.Box { w: .Fixed { pt: 76.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, gap: 6.0, style: st }) { mut v =>
+        if ready { v.on_click(.Play(i)) }
+        v.describe_label("Play ${item.name}")
+        drop_view(mut v, "drop", 16.0, color)
+        v.text("t", "Play", label)
+    }
+}
+
+priv fn projects_screen(s: State, mut v: ui.View<Msg>, p: Palette) {
+    v.key(.Up, ui.Mods {}, .Move(-1))
+    v.key(.Down, ui.Mods {}, .Move(1))
+    v.key(.Enter, ui.Mods {}, .PlayChosen)
+    v.key(.Char { ch: 'e' }, ui.Mods {}, .EditChosen)
+    v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .NewProject)
+    bar(mut v, "Clot", p) { mut v => push(mut v, "new", "plus", "New Project", .Quiet, p, .NewProject) }
+    if s.projects.len() == 0 {
+        empty(mut v, "No projects yet", "A project opens the apps and starts the commands you need.", EMPTY_H, p)
+        v.row("examples", ui.Box { h: .Fixed { pt: 44.0 }, justify: .Center }) { mut v =>
+            push(mut v, "add", "", "Add Example Projects", .Quiet, p, .AddExamples)
+        }
+    } else {
+        v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+            for i in 0..s.projects.len() {
+                if i > 0 { rule(mut v, "line$i", p) }
+                project_row(mut v, i, s.projects[i], i == s.chosen, p)
+            }
+        }
+    }
+    foot(mut v, p) { mut v =>
+        if s.notice.is_empty() {
+            let small = ink(mut v, p.text_2, 12.0)
+            v.text("count", plural(s.projects.len(), "project"), small)
+        } else {
+            let warn = ink(mut v, p.danger, 12.0)
+            v.text("count", s.notice, warn)
+        }
+        v.space()
+        if s.projects.len() > 0 && s.notice.is_empty() {
+            v.row("keys", ui.Box { w: .Hug, gap: 14.0, align: .Center }) { mut v =>
+                key_hint(mut v, "choose", "↑↓", "Choose", p)
+                key_hint(mut v, "play", "↩", "Play", p)
+                key_hint(mut v, "edit", "E", "Edit", p)
+            }
+        }
+    }
+}
+
+// ---------- One project ----------
+
+fn project_head(mut v: ui.View<Msg>, item: Project, detail: str, p: Palette) {
+    let name = ink(mut v, p.text, 20.0, ui.FACE_SEMIBOLD)
+    let small = ink(mut v, p.text_2, 12.0)
+    v.row("head", ui.Box { h: .Fixed { pt: HEAD_H }, align: .Center, gap: 12.0, pad: ui.Insets { left: 16.0, right: 24.0 } }) { mut v =>
+        cover_view(mut v, item.cover, true, p)
+        v.col("words", ui.Box { gap: 6.0 }) { mut v =>
+            v.text("name", short(mut v, item.name, 20.0, ui.FACE_SEMIBOLD, 520.0), name)
+            v.text("detail", detail, small)
+        }
+    }
+}
+
+fn step_icon(mut v: ui.View<Msg>, step: Step, p: Palette) {
+    let path = step.icon_path()
+    if !path.is_empty() {
+        app_icon(mut v, "icon", path, 24.0)
+        return
+    }
+    let st = v.style(ui.Style { bg: .Some(p.pressed), radius: 4.0 })
+    v.row("icon", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        symbol(mut v, "term", "terminal", 16.0, 12.0, p.text)
+    }
+}
+
+pub fn when_text(item: Project, step: Step) -> str {
+    if step.after is .Some(at) && at < item.steps.len() { "After ${item.steps[at].name}" } else { "At start" }
+}
+
+// ---------- Launch ----------
+
+priv fn launch_screen(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let item = s.projects[s.chosen]
+    let total = s.progress.len()
+    v.key(.Escape, ui.Mods {}, .Back)
+    if s.is_stuck() { v.key(.Enter, ui.Mods {}, .Retry) }
+    bar(mut v, "Starting ${item.name}", p) { mut _v => () }
+    let name = ink(mut v, p.text, 13.0, ui.FACE_MEDIUM)
+    let dim = ink(mut v, p.text_3, 13.0, ui.FACE_MEDIUM)
+    let small = ink(mut v, p.text_2, 12.0)
+    let live = ink(mut v, p.red_text, 12.0)
+    let bad = ink(mut v, p.danger, 12.0)
+    v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+        project_head(mut v, item, "${s.ready_count()} of ${plural(total, "step")} ready", p)
+        for i in 0..total {
+            let step = item.steps[i]
+            rule(mut v, "line$i", p)
+            v.row_ix(i, ui.Box { h: .Fixed { pt: STEP_H }, align: .Center, gap: 12.0, pad: ui.Insets.xy(24.0, 0.0) }) { mut v =>
+                step_icon(mut v, step, p)
+                v.text_box("name", short(mut v, step.name, 13.0, ui.FACE_MEDIUM, 330.0), .Fill, .Hug, if s.progress[i] is .Waiting { dim } else { name })
+                match s.progress[i] {
+                    .Waiting => {
+                        v.text("state", short(mut v, when_text(item, step), 12.0, ui.FACE_REGULAR, 200.0), small)
+                        symbol(mut v, "mark", "circle", 16.0, 11.0, p.text_3)
+                    }
+                    .Running => {
+                        v.text("state", if step.action is .App { .. } { "Opening" } else { "Starting" }, live)
+                        symbol(mut v, "mark", "circle.fill", 16.0, 11.0, p.red)
+                    }
+                    .Failed => {
+                        v.text("state", s.faults[i], bad)
+                        symbol(mut v, "mark", "exclamationmark.triangle.fill", 16.0, 12.0, p.danger)
+                    }
+                    .Ready => {
+                        v.text("state", "Ready", small)
+                        symbol(mut v, "mark", "checkmark", 16.0, 12.0, p.text)
+                    }
+                }
+            }
+        }
+    }
+    foot(mut v, p) { mut v =>
+        if !s.detail.is_empty() { v.text("note", short(mut v, s.detail, 12.0, ui.FACE_REGULAR, 330.0), small) }
+        v.space()
+        if s.is_stuck() {
+            if s.failed < total && item.steps[s.failed].action is .Command { run_in: .Background, .. } {
+                push(mut v, "log", "", "Show Log", .Quiet, p, .Ask(.ShowLog(s.failed)))
+            }
+            push(mut v, "stop", "", "Close", .Quiet, p, .Back)
+            push(mut v, "retry", "", "Try Again", .Red, p, .Retry)
+        } else {
+            push(mut v, "stop", "", "Stop", .Quiet, p, .Back)
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = Palette.of(s.dark)
+    let root = v.style(ui.Style { bg: .Some(p.bg) })
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        match s.screen {
+            .Projects => projects_screen(s, mut v, p)
+            .Details => details_screen(s, mut v, p)
+            .Edit => edit_screen(s, mut v, p)
+            .Apps => apps_screen(s, mut v, p)
+            .Step => step_screen(s, mut v, p)
+            .Launch => launch_screen(s, mut v, p)
+        }
+    }
+}

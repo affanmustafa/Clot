@@ -1,0 +1,95 @@
+/// Reading and saving projects, and finding installed apps.
+namespace clot
+
+/// The layout of the saved file. Raise it when an older Clot could misread a newer file.
+const FORMAT: u64 = 1
+const FILE: str = "projects.json"
+
+@derive(std.Json)
+priv struct Saved {
+    format: u64
+    projects: Vec<Project>
+}
+
+/// Where this user's projects live, or `.None` without a home folder.
+pub fn data_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) { .Some("$home/Library/Application Support/Clot") } else { .None }
+}
+
+pub struct Loaded {
+    pub projects: Vec<Project> = []
+    pub notice: str = ""
+    /// False when saving would destroy a file this version can't read.
+    pub can_save: bool = true
+}
+
+/// Reads the projects in `dir`. A missing file is a first run. A damaged one is moved aside, never overwritten.
+pub fn load(dir: str) -> Loaded needs { std.sys.Fs } {
+    let path = "$dir/$FILE"
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return Loaded {} }
+            return Loaded { notice: "Clot can’t open its projects file, so changes won’t be saved.", can_save: false }
+        }
+        std.Malformed { .. } => { return set_aside(dir) }
+    }
+    let saved = std.json.decode<Saved>(text) catch { std.json.Bad { .. } => { return set_aside(dir) } }
+    if saved.format > FORMAT {
+        return Loaded { notice: "These projects need a newer Clot. Changes won’t be saved.", can_save: false }
+    }
+    let projects = move saved.projects
+    for p in mut projects { p.repair() }
+    Loaded { projects }
+}
+
+priv fn set_aside(dir: str) -> Loaded needs { std.sys.Fs } {
+    let n: u64 = 1
+    loop {
+        let name = "projects-damaged-$n.json"
+        let taken = std.sys.Fs.exists("$dir/$name") catch { std.sys.IoError { .. } => false }
+        if taken { n += 1; continue }
+        std.sys.Fs.rename("$dir/$FILE", "$dir/$name") catch {
+            std.sys.IoError { .. } => { return Loaded { notice: "The projects file is damaged. Changes won’t be saved.", can_save: false } }
+        }
+        return Loaded { notice: "The projects file was damaged. It’s kept as $name." }
+    }
+}
+
+/// Saves every project. Returns what went wrong, or `""`.
+pub fn save(dir: str, projects: Vec<Project>) -> str needs { std.sys.Fs } {
+    let text = std.json.encode(Saved { format: FORMAT, projects: projects.clone() })
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write("$dir/$FILE", std.bytes.of_str(text))?
+        ""
+    } catch { std.sys.IoError { .. } => "Clot couldn’t save your projects. It will try again after your next change." }
+}
+
+/// The standard Applications folders, for everyone and for this user.
+pub fn app_folders() -> Vec<str> needs { std.sys.Env } {
+    let out = ["/Applications", "/System/Applications"]
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) { out.push("$home/Applications") }
+    out
+}
+
+/// Apps in `folders` and one folder down, such as Utilities, sorted by name. Never looks inside an
+/// app, so its bundled helpers stay out. A folder that can't be read adds nothing.
+pub fn find_apps(folders: Vec<str>) -> Vec<AppInfo> needs { std.sys.Fs } {
+    let out: Vec<AppInfo> = []
+    for folder in folders { add_from(folder, true, mut out) }
+    out.sort_by { a, b => std.text.cmp(a.name.lower(), b.name.lower()) }
+    out
+}
+
+priv fn add_from(folder: str, deeper: bool, mut out: Vec<AppInfo>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => { return } }
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let path = "$folder/${e.name}"
+        if e.name.ends_with(".app") {
+            out.push(AppInfo { name: app_name(path), path })
+        } else if deeper && e.kind is .Dir {
+            add_from(path, false, mut out)
+        }
+    }
+}

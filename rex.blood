@@ -1,0 +1,131 @@
+/// Tabs in Rex, through its command-line tool. This runs in a child of Clot (`clot --rex-tab`), so it may wait.
+///
+/// Each project gets a Rex session with its name, and each step a tab in it. A tab whose command is
+/// still running is left alone, so playing a project twice doesn't start its servers twice. A tab whose
+/// command has ended is replaced.
+namespace clot
+
+@derive(std.Json)
+priv struct RexSession { session_id: str, label: str = "" }
+@derive(std.Json)
+priv struct RexSessions { sessions: Vec<RexSession> = [] }
+@derive(std.Json)
+priv struct RexBlock { block_id: str }
+@derive(std.Json)
+priv struct RexLayer { blocks: Vec<RexBlock> = [] }
+@derive(std.Json)
+priv struct RexWindow { window_id: str, label: str = "", layers: Vec<RexLayer> = [] }
+@derive(std.Json)
+priv struct RexWindows { windows: Vec<RexWindow> = [] }
+
+@derive(Copy, std.Json)
+priv struct RexExit { exit_code: i64 = 0 }
+/// `last_exit` is empty while the tab's command runs.
+@derive(Copy, std.Json)
+priv struct RexProcess { last_exit: Option<RexExit> = .None }
+
+fn has_ended(text: str) -> bool {
+    let p = std.json.decode<RexProcess>(text) catch { std.json.Bad { .. } => { return false } }
+    p.last_exit is .Some(_)
+}
+
+fn is_running(text: str) -> bool {
+    let p = std.json.decode<RexProcess>(text) catch { std.json.Bad { .. } => { return false } }
+    p.last_exit is .None
+}
+
+/// Rex's command-line tool, or `""` when Rex isn't installed. It isn't on the PATH outside Rex.
+priv fn find_rex(home: str) -> str needs { std.sys.Fs } {
+    let places = [
+        "$home/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+        "$REX_PATH/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
+        "$home$REX_PATH/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
+    ]
+    for path in places { if is_there(path) { return path.clone() } }
+    ""
+}
+
+/// Runs `rex` and returns what it printed, or `.None` after passing on its error.
+priv fn ask_rex(rex: str, args: Vec<str>) -> Option<str> needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command(rex)
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.timeout_ns = 30 * SECOND
+    let got = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Rex didn’t answer."); return .None } }
+    if got.status is .Code { code: 0 } { return .Some(got.stdout) }
+    std.sys.Stdio.eprintln(got.stderr.trim())
+    .None
+}
+
+priv fn session_id(rex: str, label: str) -> Option<str> needs { std.sys.Process, std.sys.Stdio } {
+    let text = ask_rex(rex, ["ls", "--json"])?
+    let all = std.json.decode<RexSessions>(text) catch { std.json.Bad { .. } => { return .None } }
+    for s in all.sessions { if s.label == label { return .Some(s.session_id.clone()) } }
+    .None
+}
+
+/// The tabs called `name` in a session: whether one still runs its command, and those left by a finished one.
+struct SameTabs { live: bool = false, finished: Vec<str> = [] }
+
+priv fn same_tabs(rex: str, session: str, name: str) -> SameTabs needs { std.sys.Process, std.sys.Stdio } {
+    let out = SameTabs {}
+    let .Some(text) = ask_rex(rex, ["window", "ls", "-s", session.clone(), "--json"]) else { return out }
+    let all = std.json.decode<RexWindows>(text) catch { std.json.Bad { .. } => { return out } }
+    for w in all.windows {
+        if w.label != name { continue }
+        let panes: Vec<str> = []
+        for l in w.layers { for b in l.blocks { panes.push(b.block_id.clone()) } }
+        let ended: u64 = 0
+        for b in panes {
+            if ask_rex(rex, ["block", "call", "-s", session.clone(), "-b", b.clone(), "process"]) is .Some(p) {
+                if is_running(p) { out.live = true } else if has_ended(p) { ended += 1 }
+            }
+        }
+        // A tab the user split is theirs now, so it stays.
+        if panes.len() == 1 && ended == 1 { out.finished.push(w.window_id.clone()) }
+    }
+    out
+}
+
+struct RexTab { session: str, name: str, folder: str, shell: str, line: str }
+
+/// `clot --rex-tab SESSION NAME FOLDER SHELL LINE`
+fn rex_tab(tab: RexTab) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let rex = find_rex(std.sys.Env.var("HOME") ?? "")
+    if rex.is_empty() { std.sys.Stdio.eprintln("Rex isn’t installed."); return 1 }
+    let args: Vec<str> = []
+    let session = ""
+    let old: Vec<str> = []
+    if session_id(rex, tab.session) is .Some(id) {
+        let same = same_tabs(rex, id, tab.name)
+        if same.live { return 0 }
+        old = same.finished.clone()
+        session = id.clone()
+        args = ["window", "new", "-s", id, tab.name.clone(), "--focus=false"]
+    } else {
+        args = ["new", tab.session.clone(), "--window", tab.name.clone()]
+    }
+    // Rex runs the user's shell directly, as `begin` does, so the command finds the same tools either way.
+    let rest: Vec<str> = ["-c", tab.folder.clone(), "--keep-open", "--shell=none", "--json", "--", tab.shell.clone(), "-lic", tab.line.clone()]
+    for a in rest { args.push(a.clone()) }
+    if ask_rex(rex, args) is .None { return 1 }
+    // Closed only now, because closing a session's last tab could end the session.
+    for w in old { let _ = ask_rex(rex, ["window", "close", "-s", session.clone(), w.clone()]) }
+    0
+}
+
+/// `clot --rex-show SESSION` brings Rex forward with that session, waiting up to 10 seconds for Rex to open.
+fn rex_show(label: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let rex = find_rex(std.sys.Env.var("HOME") ?? "")
+    if rex.is_empty() { return 1 }
+    let .Some(id) = session_id(rex, label) else { return 1 }
+    let open = std.sys.command("/usr/bin/open")
+    open.args = ["-a", "Rex"]
+    let _ = std.sys.Process.run_status(open) catch { std.sys.IoError { .. } => { return 1 } }
+    for _try in 0..20 {
+        if ask_rex(rex, ["do", "session.select", "session_id=$id"]) is .Some(_) { return 0 }
+        let nap = std.sys.command("/bin/sleep")
+        nap.args = ["0.5"]
+        let _ = std.sys.Process.run_status(nap) catch { std.sys.IoError { .. } => { return 1 } }
+    }
+    1
+}

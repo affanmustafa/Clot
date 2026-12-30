@@ -1,0 +1,11 @@
+.blood/
+.DS_Store
+/build/
+/clot
+*.o
+
+# Local notes, and design files that show one person's own projects and installed apps.
+/private/
+/CLAUDE.md
+/CLAUDE.local.md
+/design/

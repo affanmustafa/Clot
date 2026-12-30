@@ -1,0 +1,13 @@
+Package {
+    name: "clot"
+    version: "0.1.0"
+    entry: "clot.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["clot_*"]
+        macos: Link { c_sources: ["native.m"], c_flags: ["-fobjc-arc"], frameworks: ["AppKit", "UniformTypeIdentifiers"] }
+    } }
+}
